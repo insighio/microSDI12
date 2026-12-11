@@ -33,6 +33,7 @@ class SDI12:
         self._watchdog_reset = None
         self._next_watchdog_reset = None
         self._watchdog_reset_period_ms = 5000
+        self._response_regex = r"\d([+-]\d+(\.\d+)?)+"
         if self.pin_dir:
             self.p_dir = Pin(self.pin_dir, mode=Pin.OUT)
         else:
@@ -214,63 +215,74 @@ class SDI12:
 
         # Request
         meas_cmd_resp = self._send(address + measurement_name + "!")
-        if meas_cmd_resp and len(meas_cmd_resp) > 4:
-            seconds_to_wait_max = int(meas_cmd_resp[1:4].strip("\r\n\x00"))
-            number_of_measurements = -1
+        if not meas_cmd_resp:
+            return None
+
+        # if command is not withing the SDI12 specs and returns measurement response immediately
+        if re.match(self._response_regex, meas_cmd_resp):
+            return self._measurement_to_array(meas_cmd_resp)
+
+        # else if the command follows the SDI12 specs
+        if len(meas_cmd_resp) <= 4:
+            return None
+        seconds_to_wait_max = int(meas_cmd_resp[1:4].strip("\r\n\x00"))
+        number_of_measurements = -1
+        try:
+            number_of_measurements = int(meas_cmd_resp[4:])
+        except Exception as e:
+            print(
+                "error converting 'number of measurements' to int value: {}, stripped: {}".format(
+                    meas_cmd_resp[4:], meas_cmd_resp[4:].strip("\r\n\x00")
+                )
+            )
+
+        if number_of_measurements < 0:
             try:
-                number_of_measurements = int(meas_cmd_resp[4:])
+                number_of_measurements = int(re.sub("\n.*", "", meas_cmd_resp[4:]))
             except Exception as e:
                 print("error converting to int value: {}, stripped: {}".format(meas_cmd_resp[4:], meas_cmd_resp[4:].strip("\r\n\x00")))
 
-            if number_of_measurements < 0:
-                try:
-                    number_of_measurements = int(re.sub("\n.*", "", meas_cmd_resp[4:]))
-                except Exception as e:
-                    print("error converting to int value: {}, stripped: {}".format(meas_cmd_resp[4:], meas_cmd_resp[4:].strip("\r\n\x00")))
-
-            timeout = utime.ticks_ms() + seconds_to_wait_max * 1000
+        timeout = utime.ticks_ms() + seconds_to_wait_max * 1000
+        pending_bytes = self.uart.any()
+        while utime.ticks_ms() < timeout and (force_wait_period or pending_bytes == 0):
+            self._feed_watchdog_if_due()
             pending_bytes = self.uart.any()
-            while utime.ticks_ms() < timeout and (force_wait_period or pending_bytes == 0):
-                self._feed_watchdog_if_due()
-                pending_bytes = self.uart.any()
-                if pending_bytes > 0:
-                    try:
-                        line = self.uart.readline()
-                        self.log(" <~ [" + line.decode("utf-8").strip("\r\n\x00") + "]")
-                    except:
-                        self.log(" <~! [" + str(line) + "]")
-                    if not force_wait_period:
-                        break
-                utime.sleep_ms(10)
-
-            i = 0
-            values_read = 0
-            values = []
-            max_i = 9  # safety measure in case the sensor is unresponsive
-            while values_read < number_of_measurements and i < max_i:
-                retry_count = 0
-                max_retries = 5
-                while retry_count < max_retries:
-                    self._feed_watchdog_if_due()
-                    resp = self._send(address + "D" + str(i) + "!")
-                    if resp is not None and resp.strip("\r\n\x00"):
-                        break
-                    retry_count += 1
-                    self.log(
-                        "Warning: No response received for D{} command. Retrying... (Attempt {}/{})".format(i, retry_count, max_retries)
-                    )
-                    utime.sleep_ms(500)
-
-                if resp is None:
-                    self.log("Error: No response received for D{} command after {} attempts.".format(i, max_retries))
+            if pending_bytes > 0:
+                try:
+                    line = self.uart.readline()
+                    self.log(" <~ [" + line.decode("utf-8").strip("\r\n\x00") + "]")
+                except:
+                    self.log(" <~! [" + str(line) + "]")
+                if not force_wait_period:
                     break
-                values = values + self._measurement_to_array(resp)
-                values_read = len(values)
-                i += 1
+            utime.sleep_ms(10)
 
-            if values_read < number_of_measurements:
-                self.log("Warning: Expected {} measurements, but only received {}.".format(number_of_measurements, values_read))
-                return None
+        i = 0
+        values_read = 0
+        values = []
+        max_i = 9  # safety measure in case the sensor is unresponsive
+        while values_read < number_of_measurements and i < max_i:
+            retry_count = 0
+            max_retries = 5
+            while retry_count < max_retries:
+                self._feed_watchdog_if_due()
+                resp = self._send(address + "D" + str(i) + "!")
+                if resp is not None and resp.strip("\r\n\x00"):
+                    break
+                retry_count += 1
+                self.log("Warning: No response received for D{} command. Retrying... (Attempt {}/{})".format(i, retry_count, max_retries))
+                utime.sleep_ms(500)
+
+            if resp is None:
+                self.log("Error: No response received for D{} command after {} attempts.".format(i, max_retries))
+                break
+            values = values + self._measurement_to_array(resp)
+            values_read = len(values)
+            i += 1
+
+        if values_read < number_of_measurements:
+            self.log("Warning: Expected {} measurements, but only received {}.".format(number_of_measurements, values_read))
+            return None
 
         return values
 
